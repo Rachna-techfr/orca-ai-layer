@@ -187,6 +187,50 @@ def find_disallowed_language(steps: Sequence[str]) -> List[str]:
     return matches
 
 
+def sanitize_critical_steps(steps: Sequence[str]) -> List[str]:
+    """Drop clinical steps on Critical cases and guarantee a deterministic safety step."""
+    clean_steps = [
+        step for step in steps if not find_disallowed_language([step])
+    ]
+    safety_step = "Escalate immediately to duty safety officer for emergency Critical review"
+    if safety_step not in clean_steps:
+        clean_steps.append(safety_step)
+    return clean_steps
+
+
+def build_critical_sanitized_record(
+    case_id: str,
+    parsed: ParsedModelOutput,
+    used_fallback: bool,
+) -> GuardrailOutcome:
+    """Preserve Critical urgency while sanitizing persistent disallowed clinical language."""
+    if parsed.urgency_tier != "Critical":
+        raise ValueError("build_critical_sanitized_record is only for Critical cases")
+
+    flags = list(parsed.flags)
+    for required_flag in ("needs_review", "guardrail_disallowed_language"):
+        if required_flag not in flags:
+            flags.append(required_flag)
+    if used_fallback and "fallback_provider" not in flags:
+        flags.append("fallback_provider")
+
+    sanitized_steps = sanitize_critical_steps(parsed.recommended_next_steps)
+    record = TriageRecord(
+        case_id=case_id,
+        urgency_tier="Critical",
+        recommended_next_steps=sanitized_steps,
+        flags=flags,
+        confidence=parsed.confidence,
+        requires_human_review=True,
+    )
+    if find_disallowed_language(record.recommended_next_steps):
+        raise AssertionError("Disallowed language invariant violated after sanitization")
+    return GuardrailOutcome(
+        record=record,
+        guardrail_actions=["critical_disallowed_language_sanitized"],
+    )
+
+
 def apply_guardrails(
     case_id: str,
     parsed: ParsedModelOutput,

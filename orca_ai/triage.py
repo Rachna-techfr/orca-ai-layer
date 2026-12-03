@@ -9,9 +9,11 @@ from .audit import AuditEntry, AuditTrail
 from .client import ResilientLLMClient
 from .guardrails import (
     DisallowedLanguageError,
+    ParsedModelOutput,
     SchemaValidationError,
     TriageRecord,
     apply_guardrails,
+    build_critical_sanitized_record,
     build_fail_safe_record,
     validate_and_parse_raw_output,
 )
@@ -79,6 +81,7 @@ class CaseTriageAssistant:
         any_fallback = False
         final_provider = "fail_safe"
         validation_retries = 0
+        critical_language_retries = 0
 
         final_record: Optional[TriageRecord] = None
         failed_safe = False
@@ -113,6 +116,7 @@ class CaseTriageAssistant:
             raw_text = client_result.response.text
             raw_attempts.append(raw_text)
 
+            parsed: Optional[ParsedModelOutput] = None
             try:
                 parsed = validate_and_parse_raw_output(raw_text)
                 outcome = apply_guardrails(
@@ -143,14 +147,30 @@ class CaseTriageAssistant:
                 break
             except DisallowedLanguageError as exc:
                 guardrail_actions.append("disallowed_language_rejected")
-                if attempt_idx < max_attempts - 1:
+                is_critical = parsed is not None and parsed.urgency_tier == "Critical"
+                can_retry = attempt_idx < max_attempts - 1 and (
+                    not is_critical or critical_language_retries < 1
+                )
+                if can_retry:
                     validation_retries += 1
+                    if is_critical:
+                        critical_language_retries += 1
                     current_prompt = build_corrective_prompt(
                         base_prompt=base_prompt,
                         error_reason=f"disallowed clinical language: {', '.join(exc.matched_terms)}",
                         previous_output=raw_text,
                     )
                     continue
+                if is_critical:
+                    assert parsed is not None
+                    outcome = build_critical_sanitized_record(
+                        case_id=case_id,
+                        parsed=parsed,
+                        used_fallback=any_fallback,
+                    )
+                    guardrail_actions.extend(outcome.guardrail_actions)
+                    final_record = outcome.record
+                    break
                 guardrail_actions.append("disallowed_language_fail_safe_activated")
                 final_record = build_fail_safe_record(
                     case_id=case_id,

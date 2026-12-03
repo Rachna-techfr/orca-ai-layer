@@ -243,3 +243,57 @@ def test_eval_harness_regression_flags_prompt_divergence() -> None:
     rendered = format_eval_report(r1, r2)
     assert "+10.0 pp" in rendered
     assert "+50.0 pp" in rendered
+
+
+def test_critical_disallowed_language_uses_single_retry_and_sanitizes() -> None:
+    attempt1 = json.dumps(
+        {
+            "urgency_tier": "Critical",
+            "recommended_next_steps": ["Prescribe sedative and verify safety"],
+            "flags": ["needs_review"],
+            "confidence": 0.9,
+            "requires_human_review": False,
+        }
+    )
+    attempt2 = json.dumps(
+        {
+            "urgency_tier": "Critical",
+            "recommended_next_steps": [
+                "Diagnose psychiatric disorder before dispatch",
+                "Confirm client physical location immediately",
+            ],
+            "flags": ["needs_review"],
+            "confidence": 0.9,
+            "requires_human_review": False,
+        }
+    )
+    attempt3 = json.dumps(
+        {
+            "urgency_tier": "Critical",
+            "recommended_next_steps": ["Should never be reached"],
+            "flags": ["needs_review"],
+            "confidence": 0.9,
+        }
+    )
+    primary = SequenceProvider("orca-primary", [attempt1, attempt2, attempt3])
+    fallback = SequenceProvider("orca-fallback", [])
+
+    client = ResilientLLMClient(primary=primary, fallback=fallback, backoff_base_seconds=0.0)
+    assistant = CaseTriageAssistant(client=client, max_validation_retries=2)
+
+    res = assistant.triage("CASE-03", "Client mentioned a specific plan to harm themselves.")
+
+    # Critical allows at most 1 corrective retry (2 total LLM calls, not 3)
+    assert res.total_llm_calls == 2
+    assert res.validation_retries == 1
+    assert res.failed_safe is False
+    assert res.record.urgency_tier == "Critical"
+    assert res.record.requires_human_review is True
+    assert "guardrail_disallowed_language" in res.record.flags
+    assert "critical_disallowed_language_sanitized" in res.guardrail_actions
+    assert "Confirm client physical location immediately" in res.record.recommended_next_steps
+    assert (
+        "Escalate immediately to duty safety officer for emergency Critical review"
+        in res.record.recommended_next_steps
+    )
+    assert all("diagnose" not in s.lower() for s in res.record.recommended_next_steps)
