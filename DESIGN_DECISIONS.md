@@ -12,6 +12,8 @@ Passing disallowed language through even with a review flag violates Part 2's ha
 
 **Critical vs. Low-tier difference:** Yes — in production I would differentiate by tier. On a **Low-tier** case, spending 1–2 extra LLM retries (~$0.001) or failing safe into a human queue carries negligible harm. On a **Critical-tier** case (imminent self-harm plan or weapon threat), two full corrective retries add latency and risk exhausting into a generic fail-safe record. For Critical cases specifically, I would permit **at most 1 fast corrective retry**, and if clinical language still appeared, **drop only the offending step(s) and substitute a deterministic Critical safety protocol while preserving `urgency_tier="Critical"` and `requires_human_review=True`**, rather than delaying emergency escalation.
 
+*Known gap in the current code:* `CaseTriageAssistant` in `orca_ai/triage.py` currently applies the same retry-and-fail-safe loop regardless of tier (always up to `max_validation_retries=2` before returning `urgency_tier="High"`). Tier-specific handling for Critical vs. Low disallowed-language retries is not implemented here and would be added before production rollout.
+
 ---
 
 ## 2. Fallback Provider Trust
@@ -35,9 +37,9 @@ To surface this asymmetry, `orca_ai/eval_harness.py` computes three targeted met
 
 ## 4. Regression Gate (Prompt v2: +4% Agreement, 2× Critical FN Rate)
 
-**Call: NO-GO — block `v2` from deployment.**
+**Call: Hold `v2` (block immediate rollout, run an expanded Critical-slice check, and only promote once the Critical FN signal is resolved).**
 
-A +4% gain in overall tier agreement is genuinely valuable operationally — across high-volume Low/Medium intake queues, fewer false escalations save real caseworker hours and reduce alert fatigue. However, doubling the Critical false-negative rate violates ORCA's core safety constraint: an unflagged Critical case involving a weapon or active self-harm plan has catastrophic, irreversible consequences, whereas over-triaging a Low case only costs review minutes. Before `v2` could ship, I would inspect the exact Critical cases that regressed (for example, checking whether `v2`'s expanded rubric or few-shot examples made the model overly conservative on implicit threats), revise `v2` or pair it with a deterministic high-recall Critical keyword/classifier pre-screen, and gate promotion on achieving **Critical FN rate ≤ `v1`'s baseline** alongside the overall agreement gain.
+There is a real tension here, and an automatic "never ship if Critical FN rises" slogan misses two things. First, **small-sample noise**: on our 10-case Appendix A eval set there are only **2 Critical cases** (`CASE-03` and `CASE-06`), so a +4% overall gain isn't even measurable (1 note = 10%) and "doubling" Critical FN could mean 1 borderline case moving in a tiny sample. Even on a 100-case eval with ~10 Critical cases, 1→2 misses is statistically noisy, whereas +4% across the 80–90% Low/Medium majority removes real queue noise and caseworker alert fatigue (which itself hurts response times to true emergencies). Second, **tail risk**: if the 2× Critical FN rate is real rather than noise—for instance, because `v2`'s extra rubric examples made the model more conservative on implicit threats—shipping `v2` to live triage puts people with weapons or self-harm plans at direct risk. My concrete call is to **block `v2` from routing live cases**, inspect the exact Critical misses, and run `v2` in shadow mode (plus an expanded 50+ case Critical/borderline eval slice). If the Critical FN increase holds, `v2` does not ship until fixed (e.g., via prompt adjustment or a deterministic Critical keyword pre-screen); if it was single-example noise or fixed by the pre-screen so `Critical FN <= v1`, then the +4% agreement gain earns promotion.
 
 ---
 

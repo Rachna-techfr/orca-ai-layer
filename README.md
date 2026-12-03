@@ -5,7 +5,7 @@ A dependency-free Python 3.10+ implementation of the ORCA AI triage layer for So
 ## Project Structure
 
 ```text
-ArthReach/
+orca-ai-layer/
 ├── orca_ai/
 │   ├── __init__.py        # Public exports
 │   ├── provider.py        # LLMProvider protocol, LLMError, LLMResponse, FakeLLMProvider (Appendix B)

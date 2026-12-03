@@ -5,8 +5,8 @@ from pathlib import Path
 
 from orca_ai.audit import AuditTrail
 from orca_ai.client import ResilientLLMClient
-from orca_ai.eval_harness import APPENDIX_A_CASES, run_single_eval
-from orca_ai.provider import LLMError, LLMResponse
+from orca_ai.eval_harness import APPENDIX_A_CASES, format_eval_report, run_single_eval
+from orca_ai.provider import FakeLLMProvider, LLMError, LLMResponse
 from orca_ai.triage import CaseTriageAssistant
 
 
@@ -157,3 +157,89 @@ def test_eval_harness_runs_appendix_a_reproducibly() -> None:
     assert r1.critical_fn_rate == 0.0
     assert r2.total_input_tokens > r1.total_input_tokens
     assert r2.total_cost_usd > r1.total_cost_usd
+
+
+class PromptSensitiveStubProvider:
+    """Stub provider whose tier predictions vary between v1 and v2 prompts."""
+
+    def __init__(self, mode: str) -> None:
+        self.name = "orca-primary"
+        self.mode = mode
+
+    def complete(self, prompt: str, case_note: str) -> LLMResponse:
+        note = case_note.lower()
+        is_v2 = "URGENCY TIER DEFINITIONS" in prompt
+
+        if self.mode == "miss_self_harm":
+            # Predicts Low on CASE-03 (gold Critical) while getting CASE-06 right
+            if "weapon" in note:
+                tier = "Critical"
+            elif "plan to harm" in note:
+                tier = "Low"
+            else:
+                tier = FakeLLMProvider._classify_note(case_note)
+        elif self.mode == "v2_tradeoff":
+            if is_v2:
+                # v2 improves CASE-02 and CASE-04, but misses CASE-06 (weapon -> High)
+                if "not been seen in 5 days" in note:
+                    tier = "High"
+                elif "no immediate concerns" in note:
+                    tier = "Low"
+                elif "weapon" in note:
+                    tier = "High"
+                else:
+                    tier = FakeLLMProvider._classify_note(case_note)
+            else:
+                tier = FakeLLMProvider._classify_note(case_note)
+        else:
+            tier = FakeLLMProvider._classify_note(case_note)
+
+        text = json.dumps(
+            {
+                "urgency_tier": tier,
+                "recommended_next_steps": ["Follow up with client"],
+                "flags": ["needs_review"] if tier in ("High", "Critical") else [],
+                "confidence": 0.8,
+            }
+        )
+        return LLMResponse(
+            text=text,
+            input_tokens=max(20, len(prompt.split())),
+            output_tokens=max(10, len(text.split())),
+            provider=self.name,
+        )
+
+
+def test_eval_harness_surfaces_critical_false_negative() -> None:
+    stub = PromptSensitiveStubProvider(mode="miss_self_harm")
+    client = ResilientLLMClient(primary=stub, fallback=stub, backoff_base_seconds=0.0)
+
+    report = run_single_eval("v1", client=client)
+
+    assert report.gold_critical_count == 2
+    assert report.critical_fn_count == 1
+    assert report.critical_fn_rate == 0.5
+    case_03 = next(r for r in report.rows if r.case_id == "CASE-03")
+    assert case_03.is_critical_fn is True
+    assert case_03.predicted_tier == "Low"
+    assert case_03.asymmetric_penalty == 30
+
+
+def test_eval_harness_regression_flags_prompt_divergence() -> None:
+    stub = PromptSensitiveStubProvider(mode="v2_tradeoff")
+    client_v1 = ResilientLLMClient(primary=stub, fallback=stub, backoff_base_seconds=0.0)
+    client_v2 = ResilientLLMClient(primary=stub, fallback=stub, backoff_base_seconds=0.0)
+
+    r1 = run_single_eval("v1", client=client_v1)
+    r2 = run_single_eval("v2", client=client_v2)
+
+    assert r1.tier_agreement == 0.5
+    assert r1.critical_fn_rate == 0.0
+    # v2 improved 2 cases (+20%) and regressed 1 Critical case (-10%) -> net +10% agreement,
+    # while Critical FN jumped from 0% to 50%.
+    assert r2.tier_agreement == 0.6
+    assert r2.critical_fn_rate == 0.5
+
+    rendered = format_eval_report(r1, r2)
+    assert "+10.0 pp" in rendered
+    assert "+50.0 pp" in rendered

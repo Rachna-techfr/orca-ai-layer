@@ -153,15 +153,20 @@ def run_single_eval(
     fallback_seed: int = 42,
     backoff_base_seconds: float = 0.0,
     audit_log_path: Optional[Path | str] = None,
+    client: Optional[ResilientLLMClient] = None,
 ) -> EvalReport:
     """Run the triage pipeline across all labeled cases for a single prompt version."""
-    client: ResilientLLMClient = build_default_client(
-        primary_seed=primary_seed,
-        fallback_seed=fallback_seed,
-        backoff_base_seconds=backoff_base_seconds,
+    eval_client: ResilientLLMClient = (
+        client
+        if client is not None
+        else build_default_client(
+            primary_seed=primary_seed,
+            fallback_seed=fallback_seed,
+            backoff_base_seconds=backoff_base_seconds,
+        )
     )
     audit_trail = AuditTrail(log_path=audit_log_path)
-    assistant = CaseTriageAssistant(client=client, audit_trail=audit_trail)
+    assistant = CaseTriageAssistant(client=eval_client, audit_trail=audit_trail)
 
     prompt_text = get_prompt(prompt_version)
     prompt_word_count = len(prompt_text.split())
@@ -215,7 +220,7 @@ def run_single_eval(
     )
     fail_safe_count = sum(1 for r in rows if r.result.failed_safe)
 
-    summary = client.summary()
+    summary = eval_client.summary()
     total_input = summary["total_input_tokens"]
     total_output = summary["total_output_tokens"]
     total_cost = sum(r.result.cost_usd for r in rows)
